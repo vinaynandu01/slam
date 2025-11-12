@@ -1,0 +1,482 @@
+# ===============================================================================
+# SLAM LOCALIZATION-ONLY - FIXED VERSION
+# ===============================================================================
+# Fixes:
+# 1. PnP result now USED instead of ignored - converts rvec/tvec to world pose
+# 2. Displays actual camera pose from PnP, not just matched keyframe pose
+# ===============================================================================
+
+import cv2
+import torch
+import math
+import numpy as np
+import time
+import os
+import pickle
+import requests
+from collections import defaultdict, deque
+import json
+
+try:
+    DEPTH_SCALE = np.load("depth_scale_factor.npy").item()
+except Exception:
+    DEPTH_SCALE = 5.0
+
+# ---------- KeyFrame ----------
+class KeyFrame:
+    def __init__(self, frame_id, pose, features_3d, descriptors,
+                 keypoints_2d, fx, fy, cx, cy, depth_scale=DEPTH_SCALE, max_depth=3.0):
+        self.id = frame_id
+        self.pose = pose.copy()
+        self.features_3d = features_3d
+        self.descriptors = descriptors
+        self.keypoints_2d = keypoints_2d
+        self.timestamp = time.time()
+        self.fx, self.fy = fx, fy
+        self.cx, self.cy = cx, cy
+        self.depth_scale = depth_scale
+        self.max_depth = max_depth
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'pose': self.pose.tolist(),
+            'features_3d': self.features_3d,
+            'descriptors': self.descriptors.tolist() if self.descriptors is not None else None,
+            'keypoints_2d': self.keypoints_2d,
+            'timestamp': self.timestamp,
+            'fx': self.fx,
+            'fy': self.fy,
+            'cx': self.cx,
+            'cy': self.cy
+        }
+
+    @staticmethod
+    def from_dict(data):
+        descriptors = None
+        if data.get('descriptors') is not None:
+            descriptors = np.array(data['descriptors'], dtype=np.uint8)
+        kf = KeyFrame(
+            frame_id=data['id'],
+            pose=np.array(data['pose']),
+            features_3d=data.get('features_3d', []),
+            descriptors=descriptors,
+            keypoints_2d=data.get('keypoints_2d', []),
+            fx=data.get('fx', 600.0),
+            fy=data.get('fy', 600.0),
+            cx=data.get('cx', 320.0),
+            cy=data.get('cy', 240.0),
+            depth_scale=DEPTH_SCALE,
+            max_depth=3.0
+        )
+        kf.timestamp = data.get('timestamp', time.time())
+        return kf
+
+# ---------- Storage Manager ----------
+class KeyframeStorageManager:
+    def __init__(self, storage_dir="keyframes_storage"):
+        self.storage_dir = storage_dir
+        if not os.path.exists(self.storage_dir):
+            os.makedirs(self.storage_dir)
+        self.index_file = os.path.join(self.storage_dir, "keyframes_index.json")
+        self.index = self._load_index()
+
+    def _load_index(self):
+        if os.path.exists(self.index_file):
+            try:
+                with open(self.index_file, 'r') as f:
+                    return json.load(f)
+            except Exception:
+                return {'keyframes': {}}
+        return {'keyframes': {}}
+
+    def get_all_keyframes(self):
+        return sorted([int(kf_id) for kf_id in self.index.get('keyframes', {}).keys()])
+
+    def load_keyframe(self, kf_id):
+        try:
+            if str(kf_id) not in self.index.get('keyframes', {}):
+                return None
+            filename = self.index['keyframes'][str(kf_id)]['filename']
+            with open(filename, 'rb') as f:
+                data = pickle.load(f)
+            return KeyFrame.from_dict(data)
+        except Exception:
+            return None
+
+# ---------- SLAM (localization-only subset) ----------
+class SLAM:
+    def __init__(self, fx=600.0, fy=600.0, cx=320.0, cy=240.0):
+        self.fx, self.fy, self.cx, self.cy = fx, fy, cx, cy
+        self.K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=float)
+        self.storage_manager = KeyframeStorageManager()
+        self.keyframes_info = {}
+        self.spatial_grid = {}
+        self.pose = np.zeros(3, dtype=float)   # for visualization centering
+        # ORB for feature extraction on query images
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        self.orb = cv2.ORB_create(nfeatures=500)
+        self.frame_count = 0
+
+    def feature_extraction(self, gray):
+        enhanced = self.clahe.apply(gray)
+        enhanced = cv2.convertScaleAbs(enhanced, alpha=1.2, beta=5)
+        kp, desc = self.orb.detectAndCompute(enhanced, None)
+        if kp is None or desc is None or len(kp) == 0:
+            return [], None
+        # keep best by response
+        pairs = list(zip(kp, desc))
+        pairs.sort(key=lambda x: -x[0].response)
+        top = pairs[:min(len(pairs), 500)]
+        kp = [p[0] for p in top]
+        desc = np.array([p[1] for p in top], dtype=np.uint8)
+        return kp, desc
+
+    def _pnp_result_to_world_pose(self, rvec, tvec):
+        """
+        FIX: Convert PnP result (rvec, tvec) to world pose [x, y, yaw]
+
+        PnP gives camera extrinsics that transform world coords to camera coords.
+        We need to extract the camera's world position and orientation.
+        """
+        # Convert rotation vector to rotation matrix
+        R, _ = cv2.Rodrigues(rvec)
+
+        # Camera position in world frame: -R.T @ tvec
+        camera_position_world = -R.T @ tvec.reshape(3, 1)
+        x_world = camera_position_world[0, 0]
+        y_world = camera_position_world[1, 0]
+
+        # Extract yaw angle from rotation matrix
+        # Camera forward direction in world frame
+        camera_forward_world = R.T @ np.array([0, 0, 1]).reshape(3, 1)
+        forward_x = camera_forward_world[0, 0]
+        forward_y = camera_forward_world[1, 0]
+
+        # Yaw angle in world frame
+        yaw = np.arctan2(forward_y, forward_x)
+
+        return np.array([x_world, y_world, yaw], dtype=float)
+
+    def localize_image(self, image_path):
+        """
+        FIXED: Localize image using feature matching and PnP
+        Now actually USES the PnP result instead of just storing keyframe pose
+        """
+        print(f"\n📷 Loading image: {image_path}")
+        img = cv2.imread(image_path)
+        if img is None:
+            print("❌ Cannot load image")
+            return None, None, 0, 0
+        img = cv2.resize(img, (640, 480))
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        kp_test, desc_test = self.feature_extraction(gray)
+        if desc_test is None or len(kp_test) == 0:
+            print("❌ No features extracted from test image")
+            return None, None, 0, 0
+        print(f"✅ Extracted {len(kp_test)} features from test image")
+
+        all_kf_ids = self.storage_manager.get_all_keyframes()
+        if not all_kf_ids:
+            print("❌ No keyframes in storage")
+            return None, None, 0, 0
+
+        best_match_kf_id = None
+        best_confidence = 0.0
+        best_inliers = 0
+        best_camera_pose = None  # FIX: Store actual camera pose from PnP
+        best_keyframe_pose = None  # Keep keyframe pose for reference
+
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+
+        for kf_id in all_kf_ids:
+            kf = self.storage_manager.load_keyframe(kf_id)
+            if kf is None or kf.descriptors is None:
+                continue
+
+            try:
+                desc_test_uint8 = np.array(desc_test, dtype=np.uint8)
+                kf_descriptors = np.array(kf.descriptors, dtype=np.uint8)
+                matches = bf.knnMatch(desc_test_uint8, kf_descriptors, k=2)
+            except cv2.error as e:
+                print(f"   ⚠️ Error matching KF#{kf_id}: {e}")
+                continue
+
+            good_matches = []
+            for m_n in matches:
+                if len(m_n) == 2:
+                    m, n = m_n
+                    if m.distance < 0.75 * n.distance:
+                        good_matches.append(m)
+
+            if len(good_matches) < 5:
+                continue
+
+            match_confidence = len(good_matches) / (len(kf.descriptors) + 1e-6)
+
+            # build 3D–2D correspondences
+            object_points, image_points = [], []
+            for m in good_matches:
+                train_idx = m.trainIdx
+                query_idx = m.queryIdx
+                if train_idx < len(kf.features_3d):
+                    x, y, z = kf.features_3d[train_idx]
+                    object_points.append([x, y, z])
+                    if query_idx < len(kp_test):
+                        u, v = kp_test[query_idx].pt
+                        image_points.append([u, v])
+
+            if len(object_points) < 5:
+                continue
+
+            object_points = np.array(object_points, dtype=np.float32)
+            image_points = np.array(image_points, dtype=np.float32)
+
+            success, rvec, tvec, inliers = cv2.solvePnPRansac(
+                object_points, image_points, self.K, None,
+                iterationsCount=100,
+                reprojectionError=8.0,
+                confidence=0.99
+            )
+
+            inlier_count = len(inliers) if (success and inliers is not None) else 0
+            print(f"   KF#{kf_id}: conf={match_confidence*100:.1f}%, inliers={inlier_count}")
+
+            # Priority: confidence first, inliers only as tie-breaker
+            if match_confidence * 100 < 10:
+                continue
+
+            if (match_confidence > best_confidence) or (
+                abs(match_confidence - best_confidence) < 1e-4 and inlier_count > best_inliers
+            ):
+                best_confidence = match_confidence
+                best_inliers = inlier_count
+                best_match_kf_id = kf_id
+                best_keyframe_pose = kf.pose.copy()
+
+                # ================================================================
+                # FIX: Actually USE the PnP result to compute camera pose
+                # Previously: just stored keyframe pose
+                # Now: Convert rvec/tvec to world frame pose
+                # ================================================================
+                if success and rvec is not None and tvec is not None:
+                    best_camera_pose = self._pnp_result_to_world_pose(rvec, tvec)
+                else:
+                    # Fallback if PnP failed: use keyframe pose
+                    best_camera_pose = kf.pose.copy()
+
+        if best_match_kf_id is not None:
+            print(f"\n✅ BEST MATCH: KF#{best_match_kf_id}  (conf={best_confidence*100:.1f}%, inliers={best_inliers})")
+            print(f"📍 Keyframe Pose: x={best_keyframe_pose[0]:.3f}, y={best_keyframe_pose[1]:.3f}, yaw={np.degrees(best_keyframe_pose[2]):.1f}°")
+            print(f"📍 Camera Pose (PnP): x={best_camera_pose[0]:.3f}, y={best_camera_pose[1]:.3f}, yaw={np.degrees(best_camera_pose[2]):.1f}°")
+
+            # Package result with both poses for visualization
+            result_pose = {
+                'camera_pose': best_camera_pose,      # FIX: Actual camera pose from PnP
+                'keyframe_pose': best_keyframe_pose,  # Reference keyframe pose
+                'matched_kf_id': best_match_kf_id
+            }
+            return best_match_kf_id, result_pose, best_confidence, best_inliers
+        else:
+            print("❌ No good match found")
+            return None, None, 0, 0
+
+    def _spatial_grid_key(self, x, y):
+        return (int(x / 0.10), int(y / 0.10))
+
+    def draw_top_view_with_localization(self, matched_kf_id, pose_data, scale=100, size=900):
+        """
+        FIXED: Now draws both the matched keyframe and the actual localized camera pose
+        """
+        canvas = np.zeros((size, size, 3), dtype=np.uint8)
+        center_x, center_y = size // 2, size // 2
+        cam_screen_x, cam_screen_y = center_x, int(size * 0.70)
+
+        def project(x, y):
+            dx = x - self.pose[0]
+            dy = y - self.pose[1]
+            sx = int(cam_screen_x + dx * scale)
+            sy = int(cam_screen_y - dy * scale)
+            return sx, sy
+
+        # draw map features
+        for feat in self.spatial_grid.values():
+            sx, sy = project(feat['x'], feat['y'])
+            if 0 <= sx < size and 0 <= sy < size:
+                brightness = int(np.clip(200.0 / (feat['z'] + 0.5), 40, 255))
+                cv2.circle(canvas, (sx, sy), 2, (brightness, brightness, brightness), -1)
+
+        # draw keyframes as a small line
+        KEYFRAME_COLOR = (255, 0, 0)
+        LINE_LENGTH = 30
+        for kf_id_str, kf_info in self.keyframes_info.items():
+            kf_id = int(kf_id_str)
+            kf_pose = np.array(kf_info['pose'])
+            kf_x, kf_y, kf_yaw = kf_pose
+            kf_sx, kf_sy = project(kf_x, kf_y)
+            if 0 <= kf_sx < size and 0 <= kf_sy < size:
+                perp_angle = kf_yaw + math.pi / 2
+                line_ex = int(kf_sx + LINE_LENGTH * math.cos(perp_angle))
+                line_ey = int(kf_sy - LINE_LENGTH * math.sin(perp_angle))
+                cv2.line(canvas, (kf_sx, kf_sy), (line_ex, line_ey), KEYFRAME_COLOR, 3, cv2.LINE_AA)
+
+                if matched_kf_id is not None and kf_id == matched_kf_id:
+                    # Highlight matched keyframe
+                    cv2.circle(canvas, (kf_sx, kf_sy), 12, (0, 255, 255), 3)
+                    cv2.putText(canvas, f"KF{kf_id}*MATCHED*", (kf_sx - 80, kf_sy - 40),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                else:
+                    cv2.putText(canvas, f"KF{kf_id}", (kf_sx + 8, kf_sy - 8),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, KEYFRAME_COLOR, 1)
+
+        # ================================================================
+        # FIX: Draw ACTUAL camera pose from PnP instead of just keyframe
+        # ================================================================
+        if matched_kf_id is not None and pose_data is not None:
+            camera_pose = pose_data.get('camera_pose')
+            keyframe_pose = pose_data.get('keyframe_pose')
+
+            if camera_pose is not None:
+                # Draw the actual localized camera position (RED)
+                cam_x, cam_y, cam_yaw = camera_pose
+                cam_sx, cam_sy = project(cam_x, cam_y)
+                if 0 <= cam_sx < size and 0 <= cam_sy < size:
+                    # Red circle for actual camera
+                    cv2.circle(canvas, (cam_sx, cam_sy), 12, (0, 0, 255), -1)
+
+                    # Red arrow showing camera orientation
+                    arrow_len = 50
+                    arrow_ex = int(cam_sx + arrow_len * math.cos(cam_yaw))
+                    arrow_ey = int(cam_sy - arrow_len * math.sin(cam_yaw))
+                    cv2.arrowedLine(canvas, (cam_sx, cam_sy), (arrow_ex, arrow_ey),
+                                   (0, 0, 255), 3, tipLength=0.3)
+
+                    # Label
+                    cv2.putText(canvas, f"CAMERA (PnP)", (cam_sx - 80, cam_sy - 70),
+                               cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+
+                    # Draw line connecting camera to matched keyframe
+                    if keyframe_pose is not None:
+                        kf_x, kf_y, _ = keyframe_pose
+                        kf_sx, kf_sy = project(kf_x, kf_y)
+                        if 0 <= kf_sx < size and 0 <= kf_sy < size:
+                            cv2.line(canvas, (cam_sx, cam_sy), (kf_sx, kf_sy),
+                                   (255, 0, 255), 2, cv2.LINE_AA)
+
+                            # Distance between camera and keyframe
+                            dist = np.sqrt((cam_x - kf_x)**2 + (cam_y - kf_y)**2)
+                            mid_x = (cam_sx + kf_sx) // 2
+                            mid_y = (cam_sy + kf_sy) // 2
+                            cv2.putText(canvas, f"{dist:.2f}m", (mid_x, mid_y),
+                                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 2)
+
+        # Reference marker for map center
+        cv2.circle(canvas, (cam_screen_x, cam_screen_y), 8, (0, 255, 0), -1)
+
+        # Title
+        cv2.putText(canvas, "LOCALIZATION VIEW (FIXED - Shows PnP Camera Pose)", (10, 30),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+        # Legend
+        y_legend = size - 150
+        cv2.putText(canvas, "LEGEND:", (10, y_legend),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        y_legend += 30
+        cv2.circle(canvas, (30, y_legend - 5), 5, (255, 0, 0), -1)
+        cv2.putText(canvas, "BLUE = Keyframes", (50, y_legend),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
+        y_legend += 25
+        cv2.circle(canvas, (30, y_legend - 5), 5, (0, 255, 255), -1)
+        cv2.putText(canvas, "CYAN = Matched Keyframe", (50, y_legend),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        y_legend += 25
+        cv2.circle(canvas, (30, y_legend - 5), 5, (0, 0, 255), -1)
+        cv2.putText(canvas, "RED = Localized Camera (PnP)", (50, y_legend),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+        y_legend += 25
+        cv2.line(canvas, (20, y_legend - 5), (40, y_legend - 5), (255, 0, 255), 2)
+        cv2.putText(canvas, "MAGENTA = Distance to Keyframe", (50, y_legend),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 1)
+
+        return canvas
+
+# ---------- Helper to load map/keyframes into SLAM ----------
+def load_map_into_slam(slam):
+    all_kf_ids = slam.storage_manager.get_all_keyframes()
+    if not all_kf_ids:
+        print("❌ No keyframes found in storage (keyframes_index.json empty or missing).")
+        return False
+    for kf_id in all_kf_ids:
+        kf = slam.storage_manager.load_keyframe(kf_id)
+        if kf:
+            slam.keyframes_info[str(kf.id)] = {
+                'pose': kf.pose.tolist(),
+                'num_features': len(kf.features_3d),
+                'timestamp': kf.timestamp
+            }
+            # add features to spatial grid (simple aggregation)
+            for x_world, y_world, z_depth in kf.features_3d:
+                key = slam._spatial_grid_key(x_world, y_world)
+                if key not in slam.spatial_grid:
+                    slam.spatial_grid[key] = {
+                        'x': x_world, 'y': y_world, 'z': z_depth,
+                        'descriptor': None, 'quality': 1.0, 'frame': 0
+                    }
+    print(f"✅ Loaded {len(slam.keyframes_info)} keyframes with {len(slam.spatial_grid)} map points")
+    return True
+
+# ---------- Main interactive loop ----------
+def main_loop():
+    print("\n" + "="*80)
+    print("🔍 LOCALIZATION-ONLY MODE (FIXED - Uses PnP Camera Pose)")
+    print("="*80)
+    print("Map/keyframes will be loaded from 'keyframes_storage' directory.")
+    print("\nFixes applied:")
+    print("  ✅ PnP result now USED to compute actual camera pose")
+    print("  ✅ Shows both matched keyframe and localized camera position")
+    print("  ✅ Displays distance between camera and matched keyframe")
+    print("="*80 + "\n")
+
+    slam = SLAM(fx=600.0, fy=600.0, cx=320.0, cy=240.0)
+
+    loaded = load_map_into_slam(slam)
+    if not loaded:
+        print("Cannot continue without existing keyframes. Exiting.")
+        return
+
+    while True:
+        user_in = input("\nEnter image path to localize (or 'q' to quit): ").strip()
+        if user_in.lower() == 'q':
+            print("Goodbye.")
+            break
+
+        img_path = user_in
+        if not os.path.exists(img_path):
+            print("❌ Image not found. Try again.")
+            continue
+
+        matched_kf_id, pose_data, confidence, inliers = slam.localize_image(img_path)
+
+        canvas = slam.draw_top_view_with_localization(matched_kf_id, pose_data, scale=100, size=900)
+        win_name = "LOCALIZATION RESULT (FIXED) - Press 'q' to return, 'Esc' to quit"
+        cv2.imshow(win_name, canvas)
+
+        # Wait for user to press 'q' to go back to prompt, 'Esc' to exit
+        while True:
+            key = cv2.waitKey(0) & 0xFF
+            if key == ord('q'):
+                # close window and ask for image path again
+                cv2.destroyAllWindows()
+                break
+            elif key == 27:
+                # Esc: quit program entirely
+                cv2.destroyAllWindows()
+                print("Exiting.")
+                return
+            else:
+                # any other key: close window and go back to prompt
+                cv2.destroyAllWindows()
+                break
+
+if __name__ == "__main__":
+    main_loop()
